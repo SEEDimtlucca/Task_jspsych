@@ -1,0 +1,857 @@
+<!DOCTYPE html>
+<html>
+	<head>
+		<title>3 Alternative Forced Choice Spectral Modulation Detection Task</title>
+		<script src="fft.js"></script>
+		<script src="jspsych-7.2.1-dist/jspsych.js"></script>
+		<script src="jspsych-7.2.1-dist/plugin-instructions.js"></script>
+		<script src="jspsych-7.2.1-dist/plugin-audio-keyboard-response.js"></script>
+		<script src="jspsych-7.2.1-dist/plugin-html-button-response.js"></script>
+		<script src="jspsych-7.2.1-dist/plugin-html-keyboard-response.js"></script>
+		<script src="jspsych-7.2.1-dist/plugin-survey-likert.js"></script>
+		<script src="jspsych-7.2.1-dist/plugin-survey-text.js"></script>
+		<script src="jspsych-7.2.1-dist/jsQUEST.js"></script>
+		<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+		<link href="jspsych-7.2.1-dist/jspsych.css" rel="stylesheet" type="text/css"></link>
+		<link href="css/3AFC.css" rel="stylesheet" type="text/css"></link>
+
+		<meta charset="UTF-8">
+	</head>
+	<body>
+		<div id="experiment-container">
+			<canvas id="psychometricCurve" width="400" height="400"></canvas>
+		</div>
+	</body>
+
+	<script>
+		let timeline = [];
+
+		var jsPsych = initJsPsych({
+			on_finish: function() {
+			}
+		});
+
+
+var enterSubjectID = {
+    type: jsPsychSurveyText,
+    questions: [
+    {
+      prompt: `
+    <div style="text-align: justify; font-size: 18px;">
+        <p>Ti ringraziamo della tua collaborazione e del tuo contributo.<p><br>
+		<p>Affinché il compito funzioni al meglio, durante lo svolgimento ti chiediamo di <b> chiudere tutte le altre pagine internet e non essere in video chiamata.</b><p>
+		<p>Prima di proseguire, inoltre, <b>assicurati di sentirti riposato/a e nella condizione di mantenere un buon livello di attenzione per tutta la durata del compito</b>.<p>
+        <p>Quando ti senti pronto/a a cominciare inserisci il <u>codice alfanumerico personale</u> all'interno della barra sottostante e premi log in per cominciare.<p>
+		<p>Se ti serve puoi ritrovare il codice a questo <a href="https://spfs0prt01.sede.corp.sanpaoloimi.com/sites/inno0/Pagine/Profilo.aspx" target="_blank">link</a>.</p>
+		<p> Considera che se per caso dovessi interrompere il task prima di concluderlo i tuoi dati non verranno salvati, quindi in tal caso dovresti ricominciarlo da capo. <p>
+        <br>
+    </div>
+  `,
+  	required: true // Rende obbligatorio l'inserimento di una risposta
+    }
+    ],
+
+    button_label: 'Log in',
+
+};
+
+timeline.push(enterSubjectID);
+
+
+		//Initialize the audio controller
+		let audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+		const SAMPLE_RATE = 32768; //chosen so that the stimulus length is 16384 samples, or 2^14, which speeds up execution
+		const STIM_DURATION = 0.5; //seconds
+		const STIMULUS_LENGTH = SAMPLE_RATE * STIM_DURATION;
+		const ISI_DURATION = 0.4; //seconds
+		const LOWER_CUTOFF = 350; //Hz
+		const UPPER_CUTOFF = 4000; //Hz
+		//The amplitude is a rectangle
+		//Outside of these boundaries the signal is all zeros
+		const ONSET_SPECTRUM_SAMPLE = LOWER_CUTOFF / (SAMPLE_RATE / 2) * (STIMULUS_LENGTH / 2);
+		const OFFSET_SPECTRUM_SAMPLE = UPPER_CUTOFF / (SAMPLE_RATE /2) * (STIMULUS_LENGTH /2);
+
+		const TARGET_RMS = 0.0416;//-27.61 dB, which is the RMS level of the PRESTO calibration file
+
+		const RAMP_SAMPLE_LENGTH = 328; //samples, chosen to be about 0.01 s with this sample rate
+		const MOD_FREQ = 2; //Ripples Per Octave 
+		const MAX_DEPTH = 100; //dB
+		const MIN_DEPTH = 0//dB
+
+		const STEP_SIZE = [4,4,4,1,1,1,1]; //in dB, advances after every reversal and stops at the end of the array
+
+		const N_REVERSALS_TO_AVERAGE = 3; //Averages only the last reversals, to avoid the coarse adapation region
+
+
+		//Define variables to hold the auditory stimuli
+		let sound1;
+		let sound2;
+		let sound3;
+
+		//Define variable to hold the gain applied to each interval
+		//There is probably some refactoring that could be done to
+		//gather all of the stimulus information for each interval into
+		//a single object, but for now this works.
+		let levelRoveArray;
+
+		//Define which sound will be modulated in each interval
+		let modulatedSound;
+		//This is a useful variable to carry forward the correct/incorrect result from the button response to the feedback interval
+		let responseCorrect;
+		
+		let reversalDepth = Array(STEP_SIZE.length-1);  //Store the reversal threshold
+
+		let trialModDepth = Array();
+		let trialNumber = 0;
+
+		let trialProva = 0;
+		let consecutiveCorrect = 0; //per tenere il conto di quanti trial di prova di fila sono corretti
+		let trialNumberMetacognition = 0;
+		let maxTrials = 2;  // Limit to 3 trials
+		let stepSizeMetaCogn = 1; //definire di quanto sopra alla soglia si vogliono presentare i trials della metacognizione
+
+		let currentDirection = 0; //0 is descending, 1 is ascending
+		let currentReversal = 0; //index into STEP_SIZE
+		let currentModDepth = 20; //dB
+		
+		let previousTrialAtThisDepthCorrect = 0; //This is needed to implement the 2 down part of the adaptive staircase
+
+
+		function makeStimulus(targetBuffer,levelRove,modDepth) { 
+			if(targetBuffer === undefined) {
+				return 'Target Buffer not provided';
+			}
+			if(levelRove === undefined) {
+				levelRove = 0;
+			}
+
+			let realSegment = Array(OFFSET_SPECTRUM_SAMPLE - ONSET_SPECTRUM_SAMPLE);
+			let imaginarySegment = Array(OFFSET_SPECTRUM_SAMPLE - ONSET_SPECTRUM_SAMPLE);
+			for(let pointIndex = 0; pointIndex < realSegment.length; pointIndex++) {
+				//Phase is random noise
+				const randomPhase = 2*Math.PI*Math.random();
+				//Assumes the magnitude is 1.
+				if(pointIndex > ONSET_SPECTRUM_SAMPLE || pointIndex < OFFSET_SPECTRUM_SAMPLE) {
+					if(modDepth != undefined) {
+						let pointFreq = (pointIndex * (SAMPLE_RATE / 2) / (STIMULUS_LENGTH / 2)) + LOWER_CUTOFF;
+						//We use a phase of -pi/2 to ensure minimum energy at the edges, no sharp discontinuity in the spectrum
+						amplitude = Math.pow(10,(modDepth/2) * Math.sin((2*Math.PI*Math.log2(pointFreq/LOWER_CUTOFF)*MOD_FREQ)-Math.PI/2) / 20);
+					} else {
+						amplitude = 1;
+					}
+				}
+				realSegment[pointIndex] = amplitude*Math.cos(randomPhase);
+				imaginarySegment[pointIndex] = amplitude*Math.sin(randomPhase);
+
+			}
+
+			//Don't bother generating random noise for regions with no amplitude
+			let realSignal = Array(ONSET_SPECTRUM_SAMPLE).fill(0).concat(
+				realSegment.concat(
+				Array(STIMULUS_LENGTH/2 - OFFSET_SPECTRUM_SAMPLE -1).fill(0)));
+			let imaginarySignal = Array(ONSET_SPECTRUM_SAMPLE).fill(0).concat(
+				imaginarySegment.concat(
+				Array(STIMULUS_LENGTH/2 - OFFSET_SPECTRUM_SAMPLE - 1).fill(0))); 
+			//Mirror and concatenate the amplitude and phase spectra to produce a real signal
+			mirrorReal = [...realSignal];
+			mirrorReal.reverse();
+			//This odd structure is to handle the DC component (at 0) and the symmetry point (at N/2)
+			realSignal = Array(1).fill(0).concat(
+					realSignal.concat(
+					Array(1).fill(0).concat(
+					mirrorReal)));
+
+			mirrorImaginary = [...imaginarySignal];
+			mirrorImaginary.reverse();
+			//The map call multiplies each element of the mirrored portion by -1 to obtain Hermitian Symmetry
+			imaginarySignal = Array(1).fill(0).concat(
+						imaginarySignal.concat(
+						Array(1).fill(0).concat(
+						mirrorImaginary.map(currentValue => -1*currentValue))));
+
+			//Take the ifft of the spectrum
+			//This transformation is in place, which is why there is no output array.
+			//If you are messing around with the code above a nice check is that after
+			//the inverse transform imaginarySignal should be near-zero if the spectrum 
+			//was defined with proper symmetry
+			inverseTransform(realSignal,imaginarySignal);
+
+			//Adjust the gain of realSignal so the rms level matches the target level, which
+			//is defined in advanced based on our calibration signal
+			let squares = realSignal.map(value => value*value);
+			let sum = squares.reduce((total, value) => (total + value));
+			realSignalRMS = Math.sqrt(sum/realSignal.length);
+			//LevelRove is defined in dB, if it's nonzero we will need to include it in gain
+			if(levelRove == 0) {
+				gain = TARGET_RMS/realSignalRMS;
+			} else {
+				gain = Math.pow(10,levelRove/20) * TARGET_RMS/realSignalRMS;
+			}
+			realSignal = realSignal.map(currentValue => gain * currentValue);
+
+			//At this point, realSignal is in the time domain, so we apply the onset/offset ramp
+			//and amplitude modulation
+			for (let pointIndex = 0; pointIndex < realSignal.length; pointIndex ++){
+				let signalValue = realSignal[pointIndex];
+				//Apply onset/offset ramps
+				if(pointIndex < RAMP_SAMPLE_LENGTH) {
+					const rampAmplitude = Math.pow(Math.sin(Math.PI/2 * pointIndex/RAMP_SAMPLE_LENGTH),2);
+					signalValue *= rampAmplitude;
+				} else if (pointIndex > (realSignal.length - RAMP_SAMPLE_LENGTH)) {
+					const rampAmplitude = Math.pow(Math.sin(Math.PI/2 * (realSignal.length - pointIndex)/RAMP_SAMPLE_LENGTH),2);
+					signalValue *= rampAmplitude;
+				}
+				//Write into the buffer provided as the first argument
+				targetBuffer[pointIndex] = signalValue; 
+			}
+		}
+		
+
+		function playTargetDemo() {
+			var targetDemoBuffer = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+			var targetDemoBufferArray = targetDemoBuffer.getChannelData(0);
+			makeStimulus(targetDemoBufferArray,0,40);
+			targetDemoSound = audioCtx.createBufferSource();
+			targetDemoSound.buffer = targetDemoBuffer;
+			targetDemoSound.connect(audioCtx.destination);
+			targetDemoSound.start();
+		}
+
+		function playFillerDemo() {
+			var fillerDemoBuffer = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+			var fillerDemoBufferArray = fillerDemoBuffer.getChannelData(0);
+			makeStimulus(fillerDemoBufferArray,0);
+			fillerDemoSound = audioCtx.createBufferSource();
+			fillerDemoSound.buffer = fillerDemoBuffer;
+			fillerDemoSound.connect(audioCtx.destination);
+			fillerDemoSound.start();
+		}
+
+		const DEMO_PROVAVOLUME_BUTTON = '<input type="button" id="TargetProvaVolume" value="STIMOLO" class="soundButton ProvaVolume" onclick="playTargetDemo();">';
+		const DEMO_FILLER1_BUTTON ='<input type="button" id="FillerDemo" value="UGUALE" class="soundButton sound1 incorrect" onclick="playFillerDemo();">';
+		const DEMO_TARGET_BUTTON ='<input type="button" id="TargetDemo" value="DIVERSO" class="soundButton sound2 correct" onclick="playTargetDemo();">';
+		const DEMO_FILLER2_BUTTON ='<input type="button" id="FillerDemo" value="UGUALE" class="soundButton sound3 incorrect" onclick="playFillerDemo();">';
+
+		let instructions = {
+			type: jsPsychInstructions,
+			pages: [`
+    	<div style="text-align: justify; font-size: 18px;">		
+			Grazie per aver scelto di partecipare.<br><br>Come sai, il compito che ti chiediamo di svolgere fa parte di un progetto di ricerca volto a studiare alcuni aspetti relativi alla percezione acustica.<br><br>L\'esperimento è preceduto da una breve fase iniziale utile per familiarizzare con il compito, terminata la quale potrai procedere con il test vero e proprio.<br>La durata totale sarà di circa 5 minuti, ma varierà leggermente a seconda delle risposte date. <br>Di seguito ti sarà spiegato in cosa consiste il compito.<br><br> Per cominciare premi Avanti.<br><br>			 
+			</div>
+		`,	
+		`
+    	<div style="text-align: justify; font-size: 18px;">			
+			 	Indossa le cuffie e assicurati di collegarle bene al tuo computer. <br>Regola il volume dell\'audio in modo che sia a un livello confortevole, ovvero quello che utilizzi abitualmente.<br><br>Fai click sul riquadro STIMOLO per sentire un esempio di stimolo acustico e valutare il volume a cui verranno presentati i suoni. <br><br>
+			<div style="text-align: center; font-size: 18px;">		
+				${DEMO_PROVAVOLUME_BUTTON}
+			<div style="text-align: justify; font-size: 18px;">	
+				<br>Puoi regolare il volume e cliccare sul riquadro STIMOLO tutte le volte che lo ritieni necessario fino a quando il volume non ti sembrerà confortevole.<br><b>Una volta trovato il volume adatto, mantienilo invariato per tutta la durata dell\'esperimento.</b><br><br>Quando il volume ti sembra corretto premi Avanti per proseguire.<br><br>
+		 </div>
+		`,
+		`
+    	<div style="text-align: justify; font-size: 18px;">	
+				Durante il compito ti verranno presentati tre suoni.<br>Due saranno uguali, mentre uno dei tre sarà diverso dagli altri due.</b><br><br>Fai click su ognuno dei riquadri per sentire un esempio dei tre stimoli acustici che ti verranno presentati,<br> cliccando sui riquadri UGUALE sentirai che contengono lo stesso suono, mentre nel riquadro DIVERSO il suono sarà differente. <br><br>
+		<div style="text-align: center; font-size: 18px;">	
+		${DEMO_FILLER1_BUTTON} ${DEMO_TARGET_BUTTON} ${DEMO_FILLER2_BUTTON}
+		<div style="text-align: justify; font-size: 18px;">	
+		<br> Anche qui puoi cliccare sui riquadri più volte, se ne hai bisogno. <br><br> Quando sei sicuro/a che la differenza sia chiara premi Avanti per continuare con le istruzioni.<br><br>
+		 </div>
+		`,	
+		`
+    	<div style="text-align: justify; font-size: 18px;">					
+				Durante l\'esecuzione del compito,<b> dovrai individuare qual è il suono diverso </b><br>(il primo, il secondo o il terzo) e fare click sul numero corrispondente, 1, 2 o 3, come vedi nell\'immagine esemplificativa qui sotto.
+			<img src="Esempio 1-2-3.png" alt="Esempio 1-2-3" style="display: block; margin: 0 auto; max-width: 100%; height: auto;">
+				Premi Avanti per iniziare la prova.<br><br>
+		</div>
+		`],
+				button_label_next: "Avanti",
+                button_label_previous: "Indietro",
+
+			show_clickable_nav: true
+		}
+
+timeline.push(instructions);
+
+		
+
+		let prepProva = {
+			type: jsPsychHtmlButtonResponse,
+			stimulus: "",
+			choices: ['Ascolta i suoni'],
+			on_start: function() {
+				//Log the modulation depth for this trial
+				trialModDepth[trialProva] = currentModDepth;
+
+				//Choose which sound will be modulated
+				modulatedSound = Math.floor(Math.random() * 3)+1;
+				
+				levelRoveArray = Array(3);
+				for(let i = 0; i < levelRoveArray.length; i++) {
+					levelRoveArray[i] = (Math.random() * 6) - 3;
+				}
+
+				//Init an audio buffer for each sound
+				var buffer1 = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+				var buffer2 = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+				var buffer3 = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+				var bufferArray1 = buffer1.getChannelData(0);
+				var bufferArray2 = buffer2.getChannelData(0);
+				var bufferArray3 = buffer3.getChannelData(0);
+				//Fill the buffers with stuff
+				if(modulatedSound == 1) {
+					makeStimulus(bufferArray1,levelRoveArray[0],currentModDepth);
+				} else {
+					makeStimulus(bufferArray1,levelRoveArray[0]);
+				}
+				if(modulatedSound == 2) {
+					makeStimulus(bufferArray2,levelRoveArray[1],currentModDepth);
+				} else {
+					makeStimulus(bufferArray2,levelRoveArray[1]);
+				}
+				if(modulatedSound == 3) {
+					makeStimulus(bufferArray3,levelRoveArray[2],currentModDepth);
+				} else {
+					makeStimulus(bufferArray3,levelRoveArray[2]);
+				}
+
+				sound1 = audioCtx.createBufferSource();
+				sound1.buffer = buffer1;
+				sound1.connect(audioCtx.destination);
+				sound2 = audioCtx.createBufferSource();
+				sound2.buffer = buffer2;
+				sound2.connect(audioCtx.destination);
+				sound3 = audioCtx.createBufferSource();
+				sound3.buffer = buffer3;
+				sound3.connect(audioCtx.destination);
+			}
+		}
+
+		let prepStimuli = {
+			type: jsPsychHtmlButtonResponse,
+			stimulus: "",
+			choices: ['Ascolta i suoni'],
+			on_start: function() {
+				//Log the modulation depth for this trial
+				trialModDepth[trialNumber] = currentModDepth;
+
+				//Choose which sound will be modulated
+				modulatedSound = Math.floor(Math.random() * 3)+1;
+				
+				levelRoveArray = Array(3);
+				for(let i = 0; i < levelRoveArray.length; i++) {
+					levelRoveArray[i] = (Math.random() * 6) - 3;
+				}
+
+				//Init an audio buffer for each sound
+				var buffer1 = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+				var buffer2 = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+				var buffer3 = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+				var bufferArray1 = buffer1.getChannelData(0);
+				var bufferArray2 = buffer2.getChannelData(0);
+				var bufferArray3 = buffer3.getChannelData(0);
+				//Fill the buffers with stuff
+				if(modulatedSound == 1) {
+					makeStimulus(bufferArray1,levelRoveArray[0],currentModDepth);
+				} else {
+					makeStimulus(bufferArray1,levelRoveArray[0]);
+				}
+				if(modulatedSound == 2) {
+					makeStimulus(bufferArray2,levelRoveArray[1],currentModDepth);
+				} else {
+					makeStimulus(bufferArray2,levelRoveArray[1]);
+				}
+				if(modulatedSound == 3) {
+					makeStimulus(bufferArray3,levelRoveArray[2],currentModDepth);
+				} else {
+					makeStimulus(bufferArray3,levelRoveArray[2]);
+				}
+
+				sound1 = audioCtx.createBufferSource();
+				sound1.buffer = buffer1;
+				sound1.connect(audioCtx.destination);
+				sound2 = audioCtx.createBufferSource();
+				sound2.buffer = buffer2;
+				sound2.connect(audioCtx.destination);
+				sound3 = audioCtx.createBufferSource();
+				sound3.buffer = buffer3;
+				sound3.connect(audioCtx.destination);
+			}
+		}
+
+		let playSound1 = {
+			type: jsPsychHtmlKeyboardResponse,
+			stimulus: '<p class="soundButton sound1">1</p>',
+			choices: "NO_KEYS",
+			trial_duration: STIM_DURATION * 1000,
+			response_ends_trial: false,
+			on_start: function() {
+				sound1.start();
+			}
+		}
+
+		let playSound2 = {
+			type: jsPsychHtmlKeyboardResponse,
+			stimulus: '<p class="soundButton sound2">2</p>',
+			choices: "NO_KEYS",
+			trial_duration: STIM_DURATION * 1000,
+			response_ends_trial: false,
+			on_start: function() {
+				sound2.start();
+			}
+		}
+
+		let playSound3 = {
+			type: jsPsychHtmlKeyboardResponse,
+			stimulus: '<p class="soundButton sound3">3</p>',
+			choices: "NO_KEYS",
+			trial_duration: STIM_DURATION * 1000,
+			response_ends_trial: false,
+			on_start: function() {
+				sound3.start();
+			}
+		}
+
+		let ISI = {
+			type: jsPsychHtmlKeyboardResponse,
+			stimulus: "",
+			choices: "NO_KEYS",
+			trial_duration: ISI_DURATION * 1000,
+			response_ends_trial: false
+		}
+
+		let giveResponse = {
+			type: jsPsychHtmlButtonResponse,
+			stimulus: "",
+			choices: ['1', '2', '3'],
+			button_html: [  '<button class="soundButton sound1">%choice%</button>', 
+					'<button class="soundButton sound2">%choice%</button>', 
+					'<button class="soundButton sound3">%choice%</button>'],
+			on_finish: function(data) {
+				//button pressed is zero indexed, but for clarity the response buttons are indexed from 1,
+				//so we add one to button_pressed to match the response button labels
+				responseCorrect = modulatedSound == (+data.response+1);
+			}
+		}
+
+		let giveFeedback = {
+			type: jsPsychHtmlKeyboardResponse,
+			stimulus: "",
+			choices: "NO_KEYS",
+			trial_duration: 1000,
+			response_ends_trial: false,
+			on_start: function(trial) {
+				if(responseCorrect)
+				{
+					trial.stimulus = '<h1><p class="correct">&#10004; Giusto!</p></h1>';
+				} else {
+					trial.stimulus = '<h1><p class="incorrect">&#10060; Sbagliato</p></h1>';
+				}
+				if(modulatedSound == 1) {
+					trial.prompt = '<p class="soundButton sound1">1</p>';
+				} else if(modulatedSound == 2) {
+					trial.prompt = '<p class="soundButton sound2">2</p>';
+				} else if(modulatedSound == 3) {
+					trial.prompt = '<p class="soundButton sound3">3</p>';
+				}
+			}
+		}
+
+		let trialProvaNode = {
+	timeline: [prepProva, ISI, playSound1, ISI, playSound2, ISI, playSound3, giveResponse, giveFeedback],
+	loop_function: function(data) {
+
+		//Log data for this trial
+		jsPsych.data.get().addToLast({
+			trialType: 'prova',  // Indica che si tratta di un trial di prova
+			trialNumber: trialProva,
+			targetInterval: modulatedSound,
+			responseCorrect: responseCorrect,
+			modDepth: currentModDepth,
+			levelRove: levelRoveArray,
+		})
+		
+
+ // Se la risposta è corretta, incrementa il trialProva e il trialNumber
+ if (responseCorrect) {
+      trialProva = trialProva + 1;  // Incrementa trialProva (per i trial corretti)
+      //trialNumber = trialNumber + 1;  // Incrementa trialNumber (per il conteggio generale)
+
+      // Incrementa il contatore delle risposte corrette consecutive
+      consecutiveCorrect += 1;
+
+		// Se sono stati fatti 3 trial corretti consecutivi, termina il loop
+		if (consecutiveCorrect >= maxTrials+1) {
+			return false;  // Termina il loop
+		} else {
+			return true;  // Continua il loop
+		}
+		} else {
+		// Se la risposta è errata, resetta il contatore delle risposte corrette consecutive
+		consecutiveCorrect = 0;
+
+		// Continua il loop, ma non incrementa trialProva o trialNumber
+		return true;
+		}
+	}
+};
+
+timeline.push(trialProvaNode);
+	
+let TrueExpBegin = {
+			type: jsPsychInstructions,
+			pages: [`
+    		<div style="text-align: justify; font-size: 18px;">
+				Bene! Hai terminato la fase di prova. <br><b>Adesso inizierà il test vero e proprio.</b><br><br>Durante il test potrà essere difficile o molto difficile percepire la differenza tra i suoni. <br><b>Sarà normale avere dei dubbi.</b><br>A volte ti sembrerà di non riuscire a sentire nessuna differenza tra i suoni: anche questo è normale.<br>In questo caso, scegli la risposta che ti sembra più verosimile.<br><br>Attenzione: a volte i suoni differiscono nel volume, non tenere conto di questo aspetto.<br>Utilizza sempre come criterio di risposta la differenza ascoltata negli esempi.<br><br>Quando è tutto chiaro premi Avanti per cominciare.<br><br>
+   			 </div>
+ 			 `,
+			],
+							button_label_next: "Avanti",
+                button_label_previous: "Indietro",
+			show_clickable_nav: true
+		}
+
+		timeline.push(TrueExpBegin);
+
+
+		let trialNode = {
+			timeline: [prepStimuli,ISI,playSound1,ISI,playSound2,ISI,playSound3,giveResponse,giveFeedback],
+			loop_function: function(data){
+				//Log data for this trial
+				jsPsych.data.get().addToLast({trialType: 'staircase',  // Indica che si tratta di un trial della staricase
+								trialNumber:trialNumber,
+								targetInterval:modulatedSound,
+								responseCorrect:responseCorrect,
+								modDepth:currentModDepth,
+								levelRove:levelRoveArray,
+								reversals:[...reversalDepth]});
+
+				//for currentDirection, 0 is descending, 1 is ascending
+				if(currentDirection == 0) {
+					if(responseCorrect) {
+						//We only adapt downward if we get two trials correct in a row,
+						//Otherwise we just give credit and have them try again.
+						if(previousTrialAtThisDepthCorrect) {
+							currentModDepth = currentModDepth - STEP_SIZE[currentReversal];
+							previousTrialAtThisDepthCorrect = 0;
+						} else {
+							previousTrialAtThisDepthCorrect = 1;
+						}
+					} else {
+						//We were descending, but now are ascending,
+						//which is a reversal
+						reversalDepth[currentReversal] = currentModDepth;
+						currentReversal += 1;
+						currentModDepth = Math.min(currentModDepth + STEP_SIZE[currentReversal],MAX_DEPTH);
+						currentDirection = 1;
+						previousTrialAtThisDepthCorrect = 0;
+					}
+					
+				} else {
+					if(responseCorrect) {
+						if(previousTrialAtThisDepthCorrect) {
+							//we were ascending, but are now descending
+							reversalDepth[currentReversal] = currentModDepth;
+							currentReversal += 1;
+							currentModDepth = currentModDepth - STEP_SIZE[currentReversal];
+							currentDirection = 0;
+							previousTrialAtThisDepthCorrect = 0;
+						} else {
+							previousTrialAtThisDepthCorrect = 1;
+						}
+					} else {
+						currentModDepth = Math.min(currentModDepth + STEP_SIZE[currentReversal],MAX_DEPTH);
+						previousTrialAtThisDepthCorrect = 0;
+					}
+
+				} 
+				// Imposta il limite minimo per currentModDepth
+				if (currentModDepth < MIN_DEPTH) {
+ 					  currentModDepth = MIN_DEPTH;
+				}				
+
+				//If we've passed the total number of reversals exit, otherwise loop
+				if(currentReversal >= STEP_SIZE.length-1) {
+				
+					// Calcola la media delle ultime N inversioni (sostituito con `N_REVERSALS_TO_AVERAGE`)
+					let averageReversalDepth = reversalDepth.slice(reversalDepth.length - N_REVERSALS_TO_AVERAGE,reversalDepth.length).reduce((total,value) => (total + value))/N_REVERSALS_TO_AVERAGE;
+
+					
+					// Imposta `currentModDepthFix` come media + un incremento da applicare ai trial metacognition
+					currentModDepthFix = averageReversalDepth + stepSizeMetaCogn;
+
+					//Log final data
+					jsPsych.data.get().addToLast({reversals:[...reversalDepth]});
+
+					// Salva la threshold finale
+					jsPsych.data.get().addToLast({
+      				 finalThreshold: averageReversalDepth,
+    				 });
+
+					trialNumber = trialNumber + 1;
+					return false;
+
+				} else {
+					trialNumber = trialNumber + 1;
+					return true;
+				}
+
+			}
+
+		}
+
+		timeline.push(trialNode);
+
+
+		let MetaCognTaskBegin = {
+			type: jsPsychInstructions,
+			pages: [`
+    		<div style="text-align: justify; font-size: 18px;">
+				<br><br>Bene! Hai terminato la parte più lunga del compito.<br>Adesso ti chiederemo per sole altre tre volte di riconoscere il suono diverso, come hai fatto finora.<br><br>Inoltre ti chiederemo di rispondere ad alcune domande.<br><br>Quando è tutto chiaro premi Avanti per cominciare<br><br>
+			</div>
+			`,
+							],
+							button_label_next: "Avanti",
+                button_label_previous: "Indietro",
+			show_clickable_nav: true
+		}
+
+		timeline.push(MetaCognTaskBegin);
+
+
+		let prepMetacognition = {
+			type: jsPsychHtmlButtonResponse,
+			stimulus: "",
+			choices: ['Ascolta i suoni'],
+			on_start: function() {
+				//Log the modulation depth for this trial
+				trialModDepth[trialNumberMetacognition] = currentModDepthFix;
+
+				//Choose which sound will be modulated
+				modulatedSound = Math.floor(Math.random() * 3)+1;
+				
+				levelRoveArray = Array(3);
+				for(let i = 0; i < levelRoveArray.length; i++) {
+					levelRoveArray[i] = (Math.random() * 6) - 3;
+				}
+
+				//Init an audio buffer for each sound
+				var buffer1 = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+				var buffer2 = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+				var buffer3 = audioCtx.createBuffer(1, STIMULUS_LENGTH, SAMPLE_RATE);
+				var bufferArray1 = buffer1.getChannelData(0);
+				var bufferArray2 = buffer2.getChannelData(0);
+				var bufferArray3 = buffer3.getChannelData(0);
+				//Fill the buffers with stuff
+				if(modulatedSound == 1) {
+					makeStimulus(bufferArray1,levelRoveArray[0],currentModDepthFix);
+				} else {
+					makeStimulus(bufferArray1,levelRoveArray[0]);
+				}
+				if(modulatedSound == 2) {
+					makeStimulus(bufferArray2,levelRoveArray[1],currentModDepthFix);
+				} else {
+					makeStimulus(bufferArray2,levelRoveArray[1]);
+				}
+				if(modulatedSound == 3) {
+					makeStimulus(bufferArray3,levelRoveArray[2],currentModDepthFix);
+				} else {
+					makeStimulus(bufferArray3,levelRoveArray[2]);
+				}
+
+				sound1 = audioCtx.createBufferSource();
+				sound1.buffer = buffer1;
+				sound1.connect(audioCtx.destination);
+				sound2 = audioCtx.createBufferSource();
+				sound2.buffer = buffer2;
+				sound2.connect(audioCtx.destination);
+				sound3 = audioCtx.createBufferSource();
+				sound3.buffer = buffer3;
+				sound3.connect(audioCtx.destination);
+			}
+		}
+
+let customLikertStyle = `
+    <style>
+        .jspsych-survey-likert-statement {
+            font-size: 20px !important; /* Cambia la dimensione del testo delle affermazioni */
+        }
+        .jspsych-survey-likert-opts {
+            font-size: 18px !important; /* Cambia la dimensione delle opzioni di risposta */
+        }
+        .jspsych-survey-likert-opt-label {
+            font-size: 18px !important; /* Cambia la dimensione delle etichette */
+        }
+    </style>
+`;
+
+// Definisci la domanda di difficoltà
+let giveDifficultyRating = {
+	type: jsPsychSurveyLikert,
+	questions: [
+		{
+			prompt: "Quanto è stato difficile identificare il suono diverso su una scala da 1 a 7?", 
+			labels: ["1 (molto facile)", "2", "3", "4", "5", "6", "7 (molto difficile)"],
+			required: true
+		}
+	],	
+	preamble: customLikertStyle, // Aggiungi lo stile personalizzato
+	button_label: "Continua", // Cambia l'etichetta del pulsante
+
+	on_finish: function(data) {
+		// Salva la risposta del partecipante
+		let difficultyRating = data.response.Q0;  // Q0 è l'indice della prima (e unica) domanda
+		jsPsych.data.get().addToLast({difficultyRating: difficultyRating});
+	}
+};
+
+
+
+// Definisci la domanda di confidence
+let giveConfidenceRating = {
+    type: jsPsychSurveyLikert,
+    questions: [
+        {
+            prompt: "Su una scala da 1 a 7, quanto ti sei sentito/a sicuro/a nel dare la risposta su quale fosse il suono diverso?", 
+            labels: ["1 (poco sicuro/a)", "2", "3", "4", "5", "6", "7 (molto sicuro/a)"],
+            required: true
+        }
+    ],
+	preamble: customLikertStyle, // Aggiungi lo stile personalizzato
+	button_label: "Continua", // Cambia l'etichetta del pulsante
+
+    on_finish: function(data) {
+        let confidenceRating = data.response.Q0;
+        jsPsych.data.get().addToLast({confidenceRating: confidenceRating});
+    }
+};
+
+
+let MetacognitionNode = {
+	timeline: [prepMetacognition, ISI, playSound1, ISI, playSound2, ISI, playSound3, giveResponse, giveDifficultyRating, giveConfidenceRating],
+	loop_function: function(data) {
+			
+		// Log data per il task extra
+		jsPsych.data.get().addToLast({
+			trialType: 'metacognition',
+			trialNumber: trialNumber,			
+			targetInterval: modulatedSound,
+			responseCorrect: responseCorrect,
+			modDepth: currentModDepthFix,
+			levelRove: levelRoveArray,
+		});
+
+
+		// Stop loop after 3 trials
+		if (trialNumberMetacognition >= maxTrials) {
+			return false;  // Stop the loop
+		} else {
+			trialNumberMetacognition = trialNumberMetacognition + 1;  // Increment trialNumberMetacognition
+			trialNumber = trialNumber + 1;  // Increment trialNumber
+			return true;  // Continue the loop
+		}
+	}
+};
+
+timeline.push(MetacognitionNode);
+
+let ControlQuestions = {
+			type: jsPsychInstructions,
+			pages: [`
+    		<div style="text-align: justify; font-size: 18px;">
+				<br><br>Bene! <br>Il test è terminato, ti poniamo tre rapide domande prima di concludere per monitorare la condizione in cui hai svolto il test.
+			</div>
+			`,	
+			],
+							button_label_next: "Avanti",
+                button_label_previous: "Indietro",
+			show_clickable_nav: true
+		}
+
+		timeline.push(ControlQuestions);
+
+
+// Domanda: Hai fatto il test con le cuffie? (Sì/No)
+let headphoneCheck = {
+	type: jsPsychSurveyLikert,
+    questions: [
+        {
+			prompt: "Hai eseguito il compito con le cuffie?",
+			labels: ["Sì", "No"],
+			required: true // Rende la risposta obbligatoria
+        }
+    ],
+	preamble: customLikertStyle, // Aggiungi lo stile personalizzato
+	button_label: "Continua", // Cambia l'etichetta del pulsante
+
+    on_finish: function(data) {
+        // Recupera la risposta dalla struttura dei dati
+        let headphoneResponse = data.response.Q0; // 'Q0' corrisponde alla prima (e unica) domanda
+        jsPsych.data.get().addToLast({ headphoneCheck: headphoneResponse });
+   }
+};
+
+timeline.push(headphoneCheck);
+
+// Domanda: Grado di rumore nell'ambiente (scala Likert)
+let noiseCondition = {
+    type: jsPsychSurveyLikert,
+    questions: [
+        {
+            prompt: "Su una scala da 1 a 7, quanto rumore c'era nell'ambiente mentre eseguivi il compito?",
+            labels: ["1 (nessun rumore)", "2", "3", "4", "5", "6", "7 (molto rumoroso)"],
+            required: true
+        }
+    ],
+	preamble: customLikertStyle, // Aggiungi lo stile personalizzato
+	button_label: "Continua", // Cambia l'etichetta del pulsante
+
+    on_finish: function(data) {
+        let noiseRating = data.response.Q0;
+        jsPsych.data.get().addToLast({noiseCondition: noiseRating});
+    }
+};
+
+timeline.push(noiseCondition);
+
+// Domanda: Grado di stanchezza primad di iniziare il compito (scala Likert)
+let fatigueCondition = {
+    type: jsPsychSurveyLikert,
+    questions: [
+        {
+            prompt: "Su una scala da 1 a 7, quanto eri stanco/a prima di svolgere il compito?",
+            labels: ["1 (per niente stanco/a)", "2", "3", "4", "5", "6", "7 (molto stanco/a)"],
+            required: true
+        }
+    ],
+	preamble: customLikertStyle, // Aggiungi lo stile personalizzato
+	button_label: "Continua", // Cambia l'etichetta del pulsante
+
+    on_finish: function(data) {
+        let fatigueRating = data.response.Q0;
+        jsPsych.data.get().addToLast({fatigueCondition: fatigueRating});
+    }
+};
+
+timeline.push(fatigueCondition);
+
+
+var endText = {
+	type: jsPsychHtmlButtonResponse,
+	stimulus:'',
+	choices:['Grazie di aver svolto questo task! <br> Fai click per salvare e terminare'],
+	on_finish: function(data) {
+    if (data.response == 0) {  // If "end" is clicked (index 1)
+      alert("Dopo aver cliccato OK attendi qualche secondo e poi chiudi la pagina affinché i dati vengano salvati correttamente.");
+      jsPsych.endExperiment();  // End the experiment if they decline
+    }
+  }
+	
+}
+
+timeline.push(endText);
+
+		jsPsych.run(timeline);
+
+	</script>
+</html>

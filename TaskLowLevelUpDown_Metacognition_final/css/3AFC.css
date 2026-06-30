@@ -1,0 +1,39 @@
+.experimentEnd{
+	text-align : center;
+	font-size : 24px;
+	position : relative;
+	left : 50vw;
+	top : 60vh;
+	transform : translate(-50%, -50%);
+}
+
+.jspsych-display-element {
+	font-family: 'Open Sans', 'Arial', sans-serif;
+	font-size: 20px;
+	line-height: 1.6em;
+}
+
+button#jspsych-instructions-next, button#jspsych-instructions-back, .jspsych-btn {
+	color: black;
+	border: 1px solid black;
+	background: #EEE;
+	font-size: 20px;
+}
+
+.container {
+    display: flex;
+    justify-content: space-around; /* Distribuisce uniformemente gli elementi */
+    align-items: center; /* Allinea gli elementi verticalmente */
+	gap: 10px; /* Spaziatura tra i bottoni */
+    height: auto; /* Si adatta al contenuto */
+    margin-top: 20px; /* Spaziatura dall'alto */
+}
+
+.soundButton {
+    font-size: 24px;
+    color: blue;
+    padding: 10px 20px;
+    border: 1px solid #ccc;
+    border-radius: 5px;
+    cursor: pointer;
+}
